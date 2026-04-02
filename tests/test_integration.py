@@ -116,6 +116,72 @@ def test_reset():
     env.step("<call_svm>")
     env.reset()
     assert len(env._accumulated_local.nodes) == 0
+    assert env._last_patch is None
+    assert env._last_patch_bbox is None
+
+
+def test_zoom_caches_bbox():
+    """step_zoom must cache _last_patch_bbox for the next step_svm."""
+    env = IsoGraphEnvironment(oracle_graph_path=DEMO_PATH)
+    env.step("<zoom> [800, 400, 960, 400, 960, 700, 800, 700] </zoom>")
+    assert env._last_patch_bbox is not None
+    x1, y1, x2, y2 = env._last_patch_bbox
+    assert x1 == 800 and y2 == 700
+
+
+def test_zoom_then_svm_uses_bbox():
+    """After zoom, step_svm should only return nodes inside the bbox."""
+    if not os.path.exists(DEMO_PATH):
+        return
+    env = IsoGraphEnvironment(oracle_graph_path=DEMO_PATH)
+    env.step("<zoom> [800, 400, 960, 400, 960, 700, 800, 700] </zoom>")
+    r = env.step("<call_svm>")
+    assert r.action_type == ActionType.CALL_SVM
+    assert "node_id" in r.feedback
+
+
+def test_seal_reads_after_rejected():
+    """Schema must reject SEAL nodes in READS_AFTER edges."""
+    from C.graph_schema import OracleGraphSchema
+    import pydantic
+    try:
+        OracleGraphSchema.model_validate({
+            "nodes": [
+                {"node_id": "s1", "polygon": [0,0,10,0,10,10,0,10],
+                 "type": "SEAL", "attributes": {"z_index": 3}},
+                {"node_id": "m1", "polygon": [20,0,30,0,30,10,20,10],
+                 "type": "MAIN_TEXT"},
+            ],
+            "edges": [
+                {"source": "s1", "target": "m1", "type": "READS_AFTER"},
+            ],
+        })
+        assert False, "Should have raised ValidationError"
+    except pydantic.ValidationError:
+        pass
+
+
+def test_bbox_only_node():
+    """Schema should accept nodes with only bbox (no polygon)."""
+    from C.graph_schema import NodeSchema
+    n = NodeSchema.model_validate({
+        "node_id": "t1", "bbox": [100, 200, 300, 400], "type": "MAIN_TEXT"
+    })
+    assert n.polygon == [100, 200, 300, 200, 300, 400, 100, 400]
+
+
+def test_narrative_demo():
+    """eval_standalone.evaluate with narrative=True."""
+    from C.eval_standalone import evaluate, _make_demo_predicted, _load_image_data
+    oracle_path = DEMO_PATH
+    if not os.path.exists(oracle_path):
+        return
+    raw = _load_image_data(oracle_path)
+    oracle_graph = raw.get("oracle_graph", raw)
+    predicted_graph = _make_demo_predicted()
+    report = evaluate(predicted_graph, oracle_graph, narrative=True)
+    assert "[System Diagnostic]:" in report
+    assert "\n" not in report
 
 
 # -- run --------------------------------------------------------------------

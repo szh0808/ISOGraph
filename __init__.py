@@ -23,3 +23,4 @@ from .graph_schema import (
 )
 from .svm_wrapper import DummySVM, ONNXLayoutSVM, SVMBase, LocalGraph
 from .image_utils import crop_and_resize, describe_patch, polygon_to_bbox
+from .fgw_verification import TEMPORAL_EDGE_TYPES, SPATIAL_EDGE_TYPES

@@ -116,6 +116,10 @@ class IsoGraphEnvironment:
         # ---- Accumulated local evidence ----
         self._accumulated_local: LocalGraph = LocalGraph()
 
+        # ---- VE-MDP internal state: last zoom patch (I_local) ----
+        self._last_patch: Optional[Any] = None
+        self._last_patch_bbox: Optional[tuple] = None
+
         # ---- Verifier & DGR ----
         self.fgw_verifier = FGWVerifier(alpha=fgw_alpha)
         self.dgr_generator = DGRGenerator(config=dgr_config or DGRConfig())
@@ -163,12 +167,15 @@ class IsoGraphEnvironment:
     def step_zoom(self, polygon: List[float]) -> str:
         """Zoom into a region of the image.
 
-        If an actual image is loaded, performs a real crop and returns
-        metadata about the patch.  Otherwise returns a textual
-        description.
+        Caches the cropped patch internally as ``I_local(t)`` so that
+        a subsequent ``step_svm()`` call can consume it — this forms the
+        Navigate → Extract closed loop described in the VE-MDP paper.
         """
         if len(polygon) < 4:
             return "[VE-MDP Zoom] ERROR: need at least 4 coordinates."
+
+        bbox = polygon_to_bbox(polygon[:8] if len(polygon) >= 8 else polygon)
+        self._last_patch_bbox = bbox
 
         if self.image is not None:
             try:
@@ -177,7 +184,7 @@ class IsoGraphEnvironment:
                     target_size=(448, 448),
                     coord_range=max(self.img_width, self.img_height),
                 )
-                bbox = polygon_to_bbox(polygon[:8] if len(polygon) >= 8 else polygon)
+                self._last_patch = patch
                 w = int(bbox[2] - bbox[0])
                 h = int(bbox[3] - bbox[1])
                 return (
@@ -187,8 +194,10 @@ class IsoGraphEnvironment:
                     f"Local patch ready for SVM analysis."
                 )
             except Exception as exc:
+                self._last_patch = None
                 return f"[VE-MDP Zoom] Crop failed: {exc}"
         else:
+            self._last_patch = None
             return describe_patch(
                 polygon,
                 image_width=self.img_width,
@@ -200,11 +209,18 @@ class IsoGraphEnvironment:
     # ==================================================================
 
     def step_svm(self, image_patch: Any = None) -> str:
-        """Invoke the SVM and return a serialized local graph Gl."""
+        """Invoke the SVM and return a serialized local graph Gl.
+
+        Uses the most recent ``step_zoom`` patch (``I_local``) when
+        *image_patch* is not explicitly provided.
+        """
+        patch = image_patch if image_patch is not None else self._last_patch
+        bbox = self._last_patch_bbox
+
         try:
-            local_graph = self.svm.extract(image_patch=image_patch)
+            local_graph = self.svm.extract(image_patch=patch, patch_bbox=bbox)
         except NotImplementedError:
-            local_graph = DummySVM(self.oracle_graph).extract()
+            local_graph = DummySVM(self.oracle_graph).extract(patch_bbox=bbox)
         except Exception as exc:
             return f"[VE-MDP SVM] Extraction failed: {exc}"
 
@@ -326,3 +342,5 @@ class IsoGraphEnvironment:
     def reset(self) -> None:
         """Reset accumulated evidence (start a new episode)."""
         self._accumulated_local = LocalGraph()
+        self._last_patch = None
+        self._last_patch_bbox = None

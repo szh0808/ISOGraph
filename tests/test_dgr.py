@@ -71,6 +71,37 @@ def test_transport_summary():
     assert "good" in report
 
 
+def test_narrative_mode():
+    gen = DGRGenerator(DGRConfig(narrative_mode=True))
+    r = _make_result(s_node=1.0, s_edge=0.25, s_order=0.4,
+                     misaligned=[
+                         {"actual_source": "n1", "actual_target": "n2",
+                          "actual_type": "READS_AFTER", "status": "spurious_in_local"},
+                         {"expected_source": "n1", "expected_target": "n2",
+                          "expected_type": "ANNOTATES", "status": "missing_in_local"},
+                     ],
+                     inverted=[("n1", "n2")])
+    report = gen.generate(r)
+    assert "[System Diagnostic]:" in report
+    assert "distorted" in report
+    assert "ANNOTATE" in report
+    assert "reading order" in report.lower()
+    assert "\n" not in report  # single paragraph
+
+
+def test_narrative_all_pass():
+    gen = DGRGenerator(DGRConfig(narrative_mode=True))
+    report = gen.generate(_make_result())
+    assert "strong" in report
+    assert "[!!]" not in report
+
+
+def test_shr_metric():
+    from C.fgw_verification import FGWResult
+    r = FGWResult(S_node=0.8, S_edge=0.6, S_order=0.5)
+    assert abs(r.structural_hallucination_rate - (1 - (0.8+0.6+0.5)/3)) < 1e-6
+
+
 # -- run --------------------------------------------------------------------
 
 if __name__ == "__main__":

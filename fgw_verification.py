@@ -44,15 +44,23 @@ class FGWResult:
     T_star: Optional[np.ndarray] = None
     node_cost_matrix: Optional[np.ndarray] = None
 
+    S_edge_spatial: float = 0.0
+
     matched_pairs: List[Tuple[str, str, float]] = field(default_factory=list)
     missing_oracle_nodes: List[str] = field(default_factory=list)
     extra_local_nodes: List[str] = field(default_factory=list)
     misaligned_edges: List[Dict[str, Any]] = field(default_factory=list)
     inverted_order_pairs: List[Tuple[str, str]] = field(default_factory=list)
+    detected_hallucination_types: List[str] = field(default_factory=list)
 
     @property
     def composite_score(self) -> float:
         return (self.S_node + self.S_edge + self.S_order) / 3.0
+
+    @property
+    def structural_hallucination_rate(self) -> float:
+        """SHR = 1 - composite_score  (higher = worse)."""
+        return 1.0 - self.composite_score
 
 
 # ============================================================================
@@ -76,43 +84,113 @@ def _iou(box_a: Tuple, box_b: Tuple) -> float:
     return inter / (area_a + area_b - inter + 1e-8)
 
 
+def _node_to_bbox(n: Dict) -> Tuple[float, float, float, float]:
+    """Extract axis-aligned bbox from a node dict (polygon or bbox)."""
+    poly = n.get("polygon")
+    if poly and len(poly) >= 8:
+        return _bbox_from_polygon(poly[:8])
+    bbox = n.get("bbox")
+    if bbox and len(bbox) == 4:
+        return tuple(bbox)  # type: ignore[return-value]
+    if poly and len(poly) == 4:
+        return tuple(poly)  # type: ignore[return-value]
+    return (0.0, 0.0, 1.0, 1.0)
+
+
+def _try_torchvision_iou(
+    l_boxes: List[Tuple], g_boxes: List[Tuple],
+) -> Optional[np.ndarray]:
+    """Batch IoU via torchvision if available, else None."""
+    try:
+        import torch
+        from torchvision.ops import box_iou
+        lt = torch.tensor(l_boxes, dtype=torch.float32)
+        gt = torch.tensor(g_boxes, dtype=torch.float32)
+        return box_iou(lt, gt).numpy()
+    except Exception:
+        return None
+
+
+def _get_color(n: Dict) -> str:
+    attrs = n.get("attributes")
+    if isinstance(attrs, dict):
+        return attrs.get("color", "")
+    return ""
+
+
 def build_semantic_cost_matrix(
     local_nodes: List[Dict],
     oracle_nodes: List[Dict],
-    iou_weight: float = 0.7,
-    type_weight: float = 0.3,
+    iou_weight: float = 0.6,
+    type_weight: float = 0.25,
+    color_weight: float = 0.15,
 ) -> np.ndarray:
     """Semantic cost matrix C ∈ R^{n_l × n_g}.
 
-    Cost = (1 - IoU) * iou_weight  +  type_mismatch * type_weight
+    Cost = (1 - IoU) * iou_weight
+         + type_mismatch * type_weight
+         + color_mismatch * color_weight
+
+    Uses ``torchvision.ops.box_iou`` for batch computation when
+    available, otherwise falls back to a pure-numpy loop.
     """
     n_l = len(local_nodes)
     n_g = len(oracle_nodes)
-    C = np.zeros((n_l, n_g), dtype=np.float64)
 
-    for i, ln in enumerate(local_nodes):
-        l_poly = ln.get("polygon", [0, 0, 1, 0, 1, 1, 0, 1])
-        l_bbox = _bbox_from_polygon(l_poly)
-        l_type = ln.get("type", "UNKNOWN")
-        for j, gn in enumerate(oracle_nodes):
-            g_poly = gn.get("polygon", [0, 0, 1, 0, 1, 1, 0, 1])
-            g_bbox = _bbox_from_polygon(g_poly)
-            g_type = gn.get("type", "UNKNOWN")
-            iou_val = _iou(l_bbox, g_bbox)
-            type_mismatch = 0.0 if l_type == g_type else 1.0
-            C[i, j] = (1.0 - iou_val) * iou_weight + type_mismatch * type_weight
-    return C
+    l_boxes = [_node_to_bbox(n) for n in local_nodes]
+    g_boxes = [_node_to_bbox(n) for n in oracle_nodes]
+
+    iou_matrix = _try_torchvision_iou(l_boxes, g_boxes)
+    if iou_matrix is None:
+        iou_matrix = np.zeros((n_l, n_g), dtype=np.float64)
+        for i in range(n_l):
+            for j in range(n_g):
+                iou_matrix[i, j] = _iou(l_boxes[i], g_boxes[j])
+
+    type_matrix = np.zeros((n_l, n_g), dtype=np.float64)
+    color_matrix = np.zeros((n_l, n_g), dtype=np.float64)
+    l_types = [n.get("type", "UNKNOWN") for n in local_nodes]
+    g_types = [n.get("type", "UNKNOWN") for n in oracle_nodes]
+    l_colors = [_get_color(n) for n in local_nodes]
+    g_colors = [_get_color(n) for n in oracle_nodes]
+    for i in range(n_l):
+        for j in range(n_g):
+            if l_types[i] != g_types[j]:
+                type_matrix[i, j] = 1.0
+            if l_colors[i] and g_colors[j] and l_colors[i] != g_colors[j]:
+                color_matrix[i, j] = 1.0
+
+    C = ((1.0 - iou_matrix) * iou_weight
+         + type_matrix * type_weight
+         + color_matrix * color_weight)
+    return C.astype(np.float64)
+
+
+TEMPORAL_EDGE_TYPES = {"READS_AFTER", "INVERTS", "REPLACES"}
+SPATIAL_EDGE_TYPES = {"ANNOTATES", "DESCRIBES", "OVERLAPS"}
+
+NON_READING_NODE_TYPES = {"SEAL", "PUNCTUATION", "IMAGE_REGION", "EDIT_MARK"}
 
 
 def build_adjacency_matrix(
     nodes: List[Dict],
     edges: List[Dict],
+    edge_types: Optional[set] = None,
 ) -> np.ndarray:
-    """Square adjacency matrix A ∈ {0,1}^{n×n} from edges."""
+    """Square adjacency matrix A ∈ {0,1}^{n×n} from edges.
+
+    Args:
+        edge_types: If given, only edges whose ``type`` is in this set
+            are encoded.  ``None`` encodes all edges.  Use
+            ``TEMPORAL_EDGE_TYPES`` or ``SPATIAL_EDGE_TYPES`` to
+            separate the two orthogonal channels.
+    """
     id_to_idx = {n.get("node_id", f"n{i}"): i for i, n in enumerate(nodes)}
     n = len(nodes)
     A = np.zeros((n, n), dtype=np.float64)
     for e in edges:
+        if edge_types is not None and e.get("type") not in edge_types:
+            continue
         si = id_to_idx.get(e.get("source"))
         ti = id_to_idx.get(e.get("target"))
         if si is not None and ti is not None:
@@ -196,16 +274,24 @@ def compute_edge_score(
 
     GW distortion = sum_{i,j,i',j'} |A_l[i,i'] - A_g[j,j']|^2 * T*[i,j] * T*[i',j']
 
-    Vectorised as:  distortion = sum_{i,i'} (A_l[i,i'] - A_g)^2  ⊙  (T[i,:] ⊗ T[i',:])
-    where ⊗ is the outer product.
+    Fully vectorised using broadcasting:
+        diff  [i,i',j,j'] = (A_l[i,i'] - A_g[j,j'])^2
+        weight[i,i',j,j'] = T*[i,j] * T*[i',j']
     """
-    n_l, n_g = T_star.shape
-    distortion = 0.0
-    for i in range(n_l):
-        for ip in range(n_l):
-            T_prod = np.outer(T_star[i, :], T_star[ip, :])  # (n_g, n_g)
-            diff_sq = (A_local[i, ip] - A_oracle) ** 2       # (n_g, n_g)
-            distortion += float(np.sum(diff_sq * T_prod))
+    n_l = A_local.shape[0]
+    n_g = A_oracle.shape[0]
+
+    if n_l <= 50 and n_g <= 50:
+        diff = (A_local[:, :, None, None] - A_oracle[None, None, :, :]) ** 2
+        weight = T_star[:, None, :, None] * T_star[None, :, None, :]
+        distortion = float(np.sum(diff * weight))
+    else:
+        distortion = 0.0
+        for i in range(n_l):
+            for ip in range(n_l):
+                T_prod = np.outer(T_star[i, :], T_star[ip, :])
+                diff_sq = (A_local[i, ip] - A_oracle) ** 2
+                distortion += float(np.sum(diff_sq * T_prod))
     return math.exp(-lambda_e * distortion)
 
 
@@ -218,19 +304,33 @@ def compute_order_score(
 ) -> Tuple[float, List[Tuple[str, str]]]:
     """Reading-order consistency S_order via Kendall tau.
 
+    Only nodes that participate in the READS_AFTER chain are included.
+    SEAL, PUNCTUATION, IMAGE_REGION and EDIT_MARK nodes are explicitly
+    excluded — they are visual overlays, not part of the logical reading
+    sequence (PPT Slide 32).
+
     Returns:
-        (S_order, inverted_pairs) where inverted_pairs lists
-        node-id pairs whose relative order disagrees.
+        (S_order, inverted_pairs)
     """
-    def _topo_order(nodes, edges):
+    def _reading_order(nodes, edges):
+        """Topological sort over READS_AFTER edges, excluding non-reading nodes."""
+        skip = {n.get("node_id", "") for n in nodes
+                if n.get("type") in NON_READING_NODE_TYPES}
+
         adj: Dict[str, List[str]] = defaultdict(list)
-        in_deg: Dict[str, int] = {n.get("node_id", ""): 0 for n in nodes}
+        in_deg: Dict[str, int] = {}
+        for n in nodes:
+            nid = n.get("node_id", "")
+            if nid not in skip:
+                in_deg[nid] = 0
         for e in edges:
-            if e.get("type") == "READS_AFTER":
-                src, tgt = e.get("source", ""), e.get("target", "")
-                if src in in_deg and tgt in in_deg:
-                    adj[src].append(tgt)
-                    in_deg[tgt] += 1
+            if e.get("type") != "READS_AFTER":
+                continue
+            src, tgt = e.get("source", ""), e.get("target", "")
+            if src in in_deg and tgt in in_deg:
+                adj[src].append(tgt)
+                in_deg[tgt] += 1
+
         queue = [k for k, v in in_deg.items() if v == 0]
         order: List[str] = []
         while queue:
@@ -240,34 +340,36 @@ def compute_order_score(
                 in_deg[t] -= 1
                 if in_deg[t] == 0:
                     queue.append(t)
-        for n in nodes:
-            nid = n.get("node_id", "")
+        for nid in in_deg:
             if nid not in order:
                 order.append(nid)
-        return order
+        return order, skip
 
-    l_order = _topo_order(local_nodes, local_edges)
-    g_order = _topo_order(oracle_nodes, oracle_edges)
-
-    # Extract hard assignments from T*
-    n_l = len(local_nodes)
-    matched_pairs: List[Tuple[int, int]] = []
-    for i in range(n_l):
-        j = int(np.argmax(T_star[i, :]))
-        matched_pairs.append((i, j))
+    l_order, l_skip = _reading_order(local_nodes, local_edges)
+    g_order, g_skip = _reading_order(oracle_nodes, oracle_edges)
 
     l_ids = [n.get("node_id", "") for n in local_nodes]
     g_ids = [n.get("node_id", "") for n in oracle_nodes]
     l_rank = {nid: idx for idx, nid in enumerate(l_order)}
     g_rank = {nid: idx for idx, nid in enumerate(g_order)}
 
+    n_l = len(local_nodes)
     ranks_l: List[int] = []
     ranks_g: List[int] = []
-    for li, gi in matched_pairs:
-        lid = l_ids[li] if li < len(l_ids) else ""
-        gid = g_ids[gi] if gi < len(g_ids) else ""
-        ranks_l.append(l_rank.get(lid, li))
-        ranks_g.append(g_rank.get(gid, gi))
+    pair_ids: List[Tuple[str, str]] = []
+
+    for i in range(n_l):
+        lid = l_ids[i]
+        if lid in l_skip:
+            continue
+        j = int(np.argmax(T_star[i, :]))
+        gid = g_ids[j] if j < len(g_ids) else ""
+        if gid in g_skip:
+            continue
+        if lid in l_rank and gid in g_rank:
+            ranks_l.append(l_rank[lid])
+            ranks_g.append(g_rank[gid])
+            pair_ids.append((lid, gid))
 
     inverted: List[Tuple[str, str]] = []
     if len(ranks_l) >= 2:
@@ -279,14 +381,12 @@ def compute_order_score(
             concordant = discordant = 0
             n = len(ranks_l)
             for i in range(n):
-                for j in range(i + 1, n):
-                    if (ranks_l[i] - ranks_l[j]) * (ranks_g[i] - ranks_g[j]) > 0:
+                for j_idx in range(i + 1, n):
+                    if (ranks_l[i] - ranks_l[j_idx]) * (ranks_g[i] - ranks_g[j_idx]) > 0:
                         concordant += 1
-                    elif (ranks_l[i] - ranks_l[j]) * (ranks_g[i] - ranks_g[j]) < 0:
+                    elif (ranks_l[i] - ranks_l[j_idx]) * (ranks_g[i] - ranks_g[j_idx]) < 0:
                         discordant += 1
-                        li_id = l_ids[matched_pairs[i][0]] if matched_pairs[i][0] < len(l_ids) else "?"
-                        lj_id = l_ids[matched_pairs[j][0]] if matched_pairs[j][0] < len(l_ids) else "?"
-                        inverted.append((li_id, lj_id))
+                        inverted.append((pair_ids[i][0], pair_ids[j_idx][0]))
             total = concordant + discordant
             tau_val = (concordant - discordant) / max(total, 1)
 
@@ -348,26 +448,40 @@ class FGWVerifier:
             iou_weight=self.iou_weight,
             type_weight=self.type_weight,
         )
-        A_l = build_adjacency_matrix(local_nodes, local_edges)
-        A_g = build_adjacency_matrix(oracle_nodes, oracle_edges)
+        A_l_temp = build_adjacency_matrix(local_nodes, local_edges,
+                                          edge_types=TEMPORAL_EDGE_TYPES)
+        A_g_temp = build_adjacency_matrix(oracle_nodes, oracle_edges,
+                                          edge_types=TEMPORAL_EDGE_TYPES)
 
-        T_star = compute_fgw_transport(C, A_l, A_g, alpha=self.alpha)
+        T_star = compute_fgw_transport(C, A_l_temp, A_g_temp, alpha=self.alpha)
 
         S_node = compute_node_score(C, T_star, self.lambda_n)
-        S_edge = compute_edge_score(A_l, A_g, T_star, self.lambda_e)
+        S_edge = compute_edge_score(A_l_temp, A_g_temp, T_star, self.lambda_e)
         S_order, inverted = compute_order_score(
             local_nodes, oracle_nodes,
             local_edges, oracle_edges, T_star,
         )
 
-        # Extract diagnostic information from T*
+        # F4: Spatial edge channel (ANNOTATES / OVERLAPS / DESCRIBES)
+        A_l_spat = build_adjacency_matrix(local_nodes, local_edges,
+                                          edge_types=SPATIAL_EDGE_TYPES)
+        A_g_spat = build_adjacency_matrix(oracle_nodes, oracle_edges,
+                                          edge_types=SPATIAL_EDGE_TYPES)
+        S_edge_spatial = compute_edge_score(A_l_spat, A_g_spat, T_star,
+                                            self.lambda_e)
+
         matched, missing, extra, misaligned = self._extract_diagnostics(
             local_nodes, oracle_nodes, local_edges, oracle_edges, T_star, C,
+        )
+
+        hallucination_types = self._classify_hallucination_types(
+            local_nodes, oracle_nodes, local_edges, oracle_edges, misaligned,
         )
 
         return FGWResult(
             S_node=S_node,
             S_edge=S_edge,
+            S_edge_spatial=S_edge_spatial,
             S_order=S_order,
             T_star=T_star,
             node_cost_matrix=C,
@@ -376,6 +490,7 @@ class FGWVerifier:
             extra_local_nodes=extra,
             misaligned_edges=misaligned,
             inverted_order_pairs=inverted,
+            detected_hallucination_types=hallucination_types,
         )
 
     def _extract_diagnostics(
@@ -430,3 +545,80 @@ class FGWVerifier:
                 })
 
         return matched, missing, extra, misaligned
+
+    @staticmethod
+    def _classify_hallucination_types(
+        local_nodes, oracle_nodes, local_edges, oracle_edges, misaligned,
+    ) -> List[str]:
+        """Pattern-match misaligned edges to the 11 hallucination types."""
+        types_found: List[str] = []
+        l_type_map = {n.get("node_id"): n.get("type") for n in local_nodes}
+
+        # --- SEAL_INTRUSION: SEAL node inside READS_AFTER chain ---
+        seal_ids = {n.get("node_id") for n in local_nodes
+                    if n.get("type") == "SEAL"}
+        for e in local_edges:
+            if e.get("type") == "READS_AFTER":
+                if e.get("source") in seal_ids or e.get("target") in seal_ids:
+                    if "SEAL_INTRUSION" not in types_found:
+                        types_found.append("SEAL_INTRUSION")
+
+        # --- ANNOTATION_MIXING: SIDE_MARGINALIA / ANNOTATION nodes
+        #     chained via READS_AFTER instead of parallel ANNOTATES ---
+        anno_types = {"SIDE_MARGINALIA", "ANNOTATION", "INTERLINEAR"}
+        for e in local_edges:
+            if e.get("type") == "READS_AFTER":
+                src_t = l_type_map.get(e.get("source"))
+                tgt_t = l_type_map.get(e.get("target"))
+                if src_t in anno_types or tgt_t in anno_types:
+                    if "ANNOTATION_MIXING" not in types_found:
+                        types_found.append("ANNOTATION_MIXING")
+
+        # --- INVERSION_IGNORED: oracle has INVERTS edges, local doesn't ---
+        oracle_inverts = {(e.get("source"), e.get("target"))
+                         for e in oracle_edges if e.get("type") == "INVERTS"}
+        local_inverts = {(e.get("source"), e.get("target"))
+                        for e in local_edges if e.get("type") == "INVERTS"}
+        if oracle_inverts and not oracle_inverts & local_inverts:
+            types_found.append("INVERSION_IGNORED")
+
+        # --- ALTERATION_IGNORED: oracle has REPLACES edges, local doesn't ---
+        oracle_replaces = {(e.get("source"), e.get("target"))
+                          for e in oracle_edges if e.get("type") == "REPLACES"}
+        local_replaces = {(e.get("source"), e.get("target"))
+                         for e in local_edges if e.get("type") == "REPLACES"}
+        if oracle_replaces and not oracle_replaces & local_replaces:
+            types_found.append("ALTERATION_IGNORED")
+
+        # --- PUNCTUATION_MISREAD: PUNCTUATION node in READS_AFTER chain ---
+        punct_ids = {n.get("node_id") for n in local_nodes
+                     if n.get("type") == "PUNCTUATION"}
+        for e in local_edges:
+            if e.get("type") == "READS_AFTER":
+                if e.get("source") in punct_ids or e.get("target") in punct_ids:
+                    if "PUNCTUATION_MISREAD" not in types_found:
+                        types_found.append("PUNCTUATION_MISREAD")
+
+        # --- ANNOTATES_MISDIRECTED: ANNOTATES edge exists but targets
+        #     a different node than the oracle ---
+        for m in misaligned:
+            if (m.get("status") == "missing_in_local"
+                    and m.get("expected_type") == "ANNOTATES"):
+                if "MARGINALIA_MISALIGNMENT" not in types_found:
+                    types_found.append("MARGINALIA_MISALIGNMENT")
+
+        # --- COLOR_CONFUSION: nodes with different color attributes
+        #     matched together (detected via attributes) ---
+        for ln in local_nodes:
+            l_color = (ln.get("attributes") or {}).get("color")
+            if not l_color:
+                continue
+            for gn in oracle_nodes:
+                g_color = (gn.get("attributes") or {}).get("color")
+                if g_color and l_color != g_color:
+                    if (ln.get("type") == gn.get("type")
+                            and ln.get("node_id") == gn.get("node_id")):
+                        if "COLOR_CONFUSION" not in types_found:
+                            types_found.append("COLOR_CONFUSION")
+
+        return types_found

@@ -12,7 +12,7 @@ and structural constraints (z-index ordering, coordinate ranges, etc.).
 from __future__ import annotations
 
 from enum import Enum
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -72,25 +72,65 @@ class NodeAttributes(BaseModel):
 
 
 class NodeSchema(BaseModel):
-    """A single visual-entity node in the oracle graph."""
+    """A single visual-entity node in the oracle graph.
+
+    Accepts *either* an 8-point ``polygon`` or a 4-value ``bbox``.
+    If only ``bbox`` is provided it is automatically expanded into a
+    polygon.  This ensures compatibility with both PPT Slide 33
+    (``bbox``) and A's demo JSON (``polygon``).
+    """
     node_id: str
-    polygon: List[float] = Field(
-        ...,
-        min_length=8,
-        max_length=8,
+    polygon: Optional[List[float]] = Field(
+        default=None,
         description="8-point polygon [x1,y1,x2,y2,x3,y3,x4,y4] in [0,1000]",
+    )
+    bbox: Optional[List[float]] = Field(
+        default=None,
+        description="4-value bbox [x_min,y_min,x_max,y_max] in [0,1000]",
     )
     text: str = ""
     type: NodeType = NodeType.UNKNOWN
     attributes: NodeAttributes = Field(default_factory=NodeAttributes)
 
-    @field_validator("polygon")
+    @model_validator(mode="after")
+    def normalise_geometry(self) -> "NodeSchema":
+        """Ensure ``polygon`` is always populated (8 values)."""
+        if self.polygon is not None and len(self.polygon) == 8:
+            pass  # already good
+        elif self.bbox is not None and len(self.bbox) == 4:
+            x1, y1, x2, y2 = self.bbox
+            self.polygon = [x1, y1, x2, y1, x2, y2, x1, y2]
+        elif self.polygon is not None and len(self.polygon) == 4:
+            x1, y1, x2, y2 = self.polygon
+            self.polygon = [x1, y1, x2, y1, x2, y2, x1, y2]
+        else:
+            raise ValueError(
+                f"Node '{self.node_id}': supply either polygon (8 values) "
+                f"or bbox (4 values)"
+            )
+        return self
+
+    @field_validator("polygon", mode="before")
     @classmethod
-    def validate_polygon_range(cls, v: List[float]) -> List[float]:
+    def validate_polygon_range(cls, v):
+        if v is None:
+            return v
         for i, coord in enumerate(v):
             if not (COORD_MIN <= coord <= COORD_MAX):
                 raise ValueError(
                     f"polygon[{i}]={coord} out of [{COORD_MIN}, {COORD_MAX}]"
+                )
+        return v
+
+    @field_validator("bbox", mode="before")
+    @classmethod
+    def validate_bbox_range(cls, v):
+        if v is None:
+            return v
+        for i, coord in enumerate(v):
+            if not (COORD_MIN <= coord <= COORD_MAX):
+                raise ValueError(
+                    f"bbox[{i}]={coord} out of [{COORD_MIN}, {COORD_MAX}]"
                 )
         return v
 
@@ -104,12 +144,15 @@ class NodeSchema(BaseModel):
             )
         return self
 
-    @property
-    def bbox(self) -> List[float]:
+    def get_bbox(self) -> List[float]:
         """Axis-aligned bounding box [x_min, y_min, x_max, y_max]."""
-        xs = self.polygon[0::2]
-        ys = self.polygon[1::2]
-        return [min(xs), min(ys), max(xs), max(ys)]
+        if self.polygon:
+            xs = self.polygon[0::2]
+            ys = self.polygon[1::2]
+            return [min(xs), min(ys), max(xs), max(ys)]
+        if self.bbox:
+            return list(self.bbox)
+        return [0, 0, 0, 0]
 
 
 class EdgeSchema(BaseModel):
@@ -148,6 +191,33 @@ class OracleGraphSchema(BaseModel):
                     )
         return self
 
+    @model_validator(mode="after")
+    def validate_seal_no_reads_after(self) -> "OracleGraphSchema":
+        """SEAL nodes must never participate in READS_AFTER edges.
+
+        Seals are visual overlays, not part of the logical reading
+        sequence.  A model that inserts a seal into the reading chain
+        commits a structural hallucination.
+        """
+        seal_ids = {n.node_id for n in self.nodes if n.type == NodeType.SEAL}
+        if not seal_ids:
+            return self
+        for e in self.edges:
+            if e.type == EdgeType.READS_AFTER:
+                if e.source in seal_ids:
+                    raise ValueError(
+                        f"SEAL node '{e.source}' must not be the source "
+                        f"of a READS_AFTER edge (seals are not in the "
+                        f"logical reading chain)"
+                    )
+                if e.target in seal_ids:
+                    raise ValueError(
+                        f"SEAL node '{e.target}' must not be the target "
+                        f"of a READS_AFTER edge (seals are not in the "
+                        f"logical reading chain)"
+                    )
+        return self
+
 
 class ImageMetadata(BaseModel):
     """Pixel dimensions of the source image."""
@@ -156,11 +226,23 @@ class ImageMetadata(BaseModel):
 
 
 class ImageDataSchema(BaseModel):
-    """Top-level schema for a single annotated image sample."""
+    """Top-level schema for a single annotated image sample.
+
+    Accepts both ``adversarial_scenario`` (A's convention) and
+    ``hallucination_type`` (PPT Slide 33 convention) — the values
+    are merged into ``adversarial_scenario``.
+    """
     image_id: str
     adversarial_scenario: str = "UNKNOWN"
+    hallucination_type: Optional[str] = None
     metadata: ImageMetadata = Field(default_factory=ImageMetadata)
     oracle_graph: OracleGraphSchema
+
+    @model_validator(mode="after")
+    def merge_scenario_field(self) -> "ImageDataSchema":
+        if self.hallucination_type and self.adversarial_scenario == "UNKNOWN":
+            self.adversarial_scenario = self.hallucination_type
+        return self
 
 
 # ============================================================================

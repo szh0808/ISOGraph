@@ -16,7 +16,7 @@ Design:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from .fgw_verification import FGWResult
 
@@ -33,6 +33,7 @@ class DGRConfig:
 
     high_cost_threshold: float = 0.6
     max_listed_errors: int = 5
+    narrative_mode: bool = False
 
 
 # ============================================================================
@@ -51,6 +52,20 @@ class DGRGenerator:
         image_id: str = "unknown",
         scenario: str = "unknown",
     ) -> str:
+        if self.cfg.narrative_mode:
+            return self._generate_narrative(result, image_id, scenario)
+        return self._generate_structured(result, image_id, scenario)
+
+    # ------------------------------------------------------------------
+    # Structured mode (original)
+    # ------------------------------------------------------------------
+
+    def _generate_structured(
+        self,
+        result: FGWResult,
+        image_id: str,
+        scenario: str,
+    ) -> str:
         lines: List[str] = []
         lines.append("[System Diagnostic Report]:")
         lines.append(f"Image: {image_id} | Scenario: {scenario}")
@@ -61,24 +76,141 @@ class DGRGenerator:
         )
         lines.append("")
 
-        # ---------- Node alignment critique ----------
         lines.append(self._node_critique(result))
-
-        # ---------- Edge topology critique ----------
         lines.append(self._edge_critique(result))
-
-        # ---------- Reading order critique ----------
+        if result.S_edge_spatial < self.cfg.tau_edge:
+            lines.append(self._spatial_critique(result))
         lines.append(self._order_critique(result))
 
+        if result.detected_hallucination_types:
+            lines.append(self._hallucination_type_critique(result))
+
         lines.append("")
-
-        # ---------- Action guidance ----------
         lines.append(self._action_guidance(result))
-
-        # ---------- Transport plan summary ----------
         lines.append(self._transport_summary(result))
 
         return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Narrative mode — single flowing paragraph matching the paper's
+    # DGR example (Slide 23 / Section 3.3)
+    # ------------------------------------------------------------------
+
+    def _generate_narrative(
+        self,
+        result: FGWResult,
+        image_id: str,
+        scenario: str,
+    ) -> str:
+        r = result
+        parts: List[str] = []
+
+        parts.append("[System Diagnostic]:")
+
+        # ---- Node channel ----
+        if r.S_node >= self.cfg.tau_node:
+            parts.append(
+                f"Semantic alignment is strong (S_node={r.S_node:.2f})."
+            )
+        else:
+            missing_str = ""
+            if r.missing_oracle_nodes:
+                names = ", ".join(
+                    f"'{n}'" for n in r.missing_oracle_nodes[:3]
+                )
+                missing_str = f" Missing entities: {names}."
+            parts.append(
+                f"Semantic alignment is poor (S_node={r.S_node:.2f}). "
+                f"The local graph does not fully cover the oracle nodes."
+                f"{missing_str}"
+            )
+
+        # ---- Edge channel ----
+        if r.S_edge >= self.cfg.tau_edge:
+            if r.S_node >= self.cfg.tau_node:
+                pass  # nothing to add
+            else:
+                parts.append(
+                    f"Spatial topology is acceptable "
+                    f"(S_edge={r.S_edge:.2f})."
+                )
+        else:
+            detail = self._narrative_edge_detail(r)
+            parts.append(
+                f"Spatial topology is distorted "
+                f"(S_edge={r.S_edge:.2f}).{detail}"
+            )
+
+        # ---- Order channel ----
+        if r.S_order < self.cfg.tau_order:
+            inv_detail = ""
+            if r.inverted_order_pairs:
+                a, b = r.inverted_order_pairs[0]
+                inv_detail = (
+                    f" For instance, '{a}' and '{b}' appear in the "
+                    f"wrong relative order."
+                )
+            parts.append(
+                f"Consequently, the reading order is inconsistent "
+                f"(Kendall tau={r.S_order:.2f}).{inv_detail}"
+            )
+
+        # ---- Guidance ----
+        failed = []
+        if r.S_node < self.cfg.tau_node:
+            failed.append("entity recognition")
+        if r.S_edge < self.cfg.tau_edge:
+            failed.append("spatial topology")
+        if r.S_order < self.cfg.tau_order:
+            failed.append("reading order")
+
+        if failed:
+            parts.append(
+                f"Please revise {', '.join(failed)} and reconstruct "
+                f"the logical edges based on this feedback."
+            )
+
+        return " ".join(parts)
+
+    def _narrative_edge_detail(self, r: FGWResult) -> str:
+        missing = [
+            e for e in r.misaligned_edges
+            if e.get("status") == "missing_in_local"
+        ]
+        spurious = [
+            e for e in r.misaligned_edges
+            if e.get("status") == "spurious_in_local"
+        ]
+        parts: List[str] = []
+
+        if spurious:
+            e = spurious[0]
+            src = e.get("actual_source", "?")
+            tgt = e.get("actual_target", "?")
+            etype = e.get("actual_type", "?")
+            parts.append(
+                f" Structural Error: You incorrectly connected "
+                f"'{src}' to '{tgt}' with a {etype} edge."
+            )
+
+        if missing:
+            e = missing[0]
+            src = e.get("expected_source", "?")
+            tgt = e.get("expected_target", "?")
+            etype = e.get("expected_type", "?")
+            if etype == "ANNOTATES":
+                parts.append(
+                    f" The layout dictates that '{src}' should "
+                    f"ANNOTATE '{tgt}' via a parallel branching "
+                    f"topology, not a linear chain."
+                )
+            else:
+                parts.append(
+                    f" Expected edge: '{src}' --[{etype}]--> '{tgt}' "
+                    f"is missing."
+                )
+
+        return "".join(parts)
 
     # ------------------------------------------------------------------
     # Critique channels
@@ -207,6 +339,81 @@ class DGRGenerator:
             "  Suggestion: Marginalia notes follow a parallel branching "
             "reading order, not a linear flattening of columns."
         )
+        return "\n".join(parts)
+
+    def _spatial_critique(self, r: FGWResult) -> str:
+        parts = [
+            f"[!!] Spatial Relationship Issue (S_edge_spatial="
+            f"{r.S_edge_spatial:.3f} < tau_e={self.cfg.tau_edge}):"
+        ]
+        annotates_issues = [
+            e for e in r.misaligned_edges
+            if e.get("expected_type") == "ANNOTATES"
+            and e.get("status") == "missing_in_local"
+        ]
+        overlaps_issues = [
+            e for e in r.misaligned_edges
+            if e.get("expected_type") == "OVERLAPS"
+            and e.get("status") == "missing_in_local"
+        ]
+        for e in annotates_issues[:self.cfg.max_listed_errors]:
+            parts.append(
+                f"  Missing ANNOTATES: '{e['expected_source']}' should "
+                f"annotate '{e['expected_target']}' but the relationship "
+                f"was not captured."
+            )
+        for e in overlaps_issues[:self.cfg.max_listed_errors]:
+            parts.append(
+                f"  Missing OVERLAPS: '{e['expected_source']}' visually "
+                f"covers '{e['expected_target']}' but this was not detected."
+            )
+        return "\n".join(parts)
+
+    _HALLUCINATION_TEMPLATES: Dict[str, str] = {
+        "SEAL_INTRUSION": (
+            "You incorrectly inserted a seal entity into the logical "
+            "reading chain. Seals are z_index=3 visual overlays and "
+            "must be skipped in READS_AFTER order."
+        ),
+        "ANNOTATION_MIXING": (
+            "Marginalia/annotations were incorrectly chained into the "
+            "main text via READS_AFTER. They should branch in parallel "
+            "via ANNOTATES edges, not flatten into a linear sequence."
+        ),
+        "INVERSION_IGNORED": (
+            "An inversion mark (勾乙) was detected in the oracle but "
+            "the corresponding INVERTS edge is missing. The reading "
+            "order of the affected segment should be reversed."
+        ),
+        "ALTERATION_IGNORED": (
+            "An alteration mark (涂改/墨钉) was detected in the oracle "
+            "but the REPLACES edge is missing. The struck-through text "
+            "should not appear in the reading chain."
+        ),
+        "PUNCTUATION_MISREAD": (
+            "Punctuation marks (句读圈点) were incorrectly inserted "
+            "into the READS_AFTER chain. They are visual markers, not "
+            "textual content."
+        ),
+        "MARGINALIA_MISALIGNMENT": (
+            "An ANNOTATES edge is missing or misdirected. A marginalia "
+            "note was not linked to its correct anchoring main-text "
+            "node."
+        ),
+        "COLOR_CONFUSION": (
+            "Nodes with different ink colors (e.g. red annotation vs "
+            "black main text) were conflated. Color defines separate "
+            "topological layers."
+        ),
+    }
+
+    def _hallucination_type_critique(self, r: FGWResult) -> str:
+        parts = ["[!!] Detected hallucination patterns:"]
+        for ht in r.detected_hallucination_types:
+            msg = self._HALLUCINATION_TEMPLATES.get(
+                ht, f"  Hallucination type: {ht}"
+            )
+            parts.append(f"  [{ht}] {msg}")
         return "\n".join(parts)
 
     # ------------------------------------------------------------------

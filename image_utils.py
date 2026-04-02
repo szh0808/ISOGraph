@@ -7,15 +7,12 @@ Coordinates follow the oracle graph convention: [0, 1000] normalized space.
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple, Union
+from typing import List, Tuple
 
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image
 except ImportError:
     Image = None  # type: ignore
-    ImageDraw = None  # type: ignore
-
-import math
 
 
 def polygon_to_bbox(polygon: List[float]) -> Tuple[float, float, float, float]:

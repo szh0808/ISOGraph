@@ -98,15 +98,63 @@ def evaluate(
     tau_node: float = 0.8,
     tau_edge: float = 0.7,
     tau_order: float = 0.6,
+    narrative: bool = False,
 ) -> str:
     """Run FGW verification + DGR generation and return the report text."""
     verifier = FGWVerifier(alpha=alpha)
     result = verifier.verify(predicted_graph, oracle_graph)
 
-    cfg = DGRConfig(tau_node=tau_node, tau_edge=tau_edge, tau_order=tau_order)
+    cfg = DGRConfig(tau_node=tau_node, tau_edge=tau_edge, tau_order=tau_order,
+                    narrative_mode=narrative)
     generator = DGRGenerator(config=cfg)
     report = generator.generate(result, image_id=image_id, scenario=scenario)
     return report
+
+
+def evaluate_batch(
+    pairs: list,
+    alpha: float = 0.5,
+    tau_node: float = 0.8,
+    tau_edge: float = 0.7,
+    tau_order: float = 0.6,
+) -> dict:
+    """Evaluate a list of (predicted, oracle, image_id, scenario) tuples.
+
+    Returns summary statistics and per-sample scores.
+    """
+    verifier = FGWVerifier(alpha=alpha)
+    cfg = DGRConfig(tau_node=tau_node, tau_edge=tau_edge, tau_order=tau_order)
+
+    results = []
+    for pred, orac, img_id, scen in pairs:
+        r = verifier.verify(pred, orac)
+        results.append({
+            "image_id": img_id,
+            "scenario": scen,
+            "S_node": r.S_node,
+            "S_edge": r.S_edge,
+            "S_order": r.S_order,
+            "SHR": r.structural_hallucination_rate,
+        })
+
+    if not results:
+        return {"count": 0}
+
+    import statistics
+    s_nodes = [r["S_node"] for r in results]
+    s_edges = [r["S_edge"] for r in results]
+    s_orders = [r["S_order"] for r in results]
+    shrs = [r["SHR"] for r in results]
+
+    return {
+        "count": len(results),
+        "S_node_mean": statistics.mean(s_nodes),
+        "S_edge_mean": statistics.mean(s_edges),
+        "S_order_mean": statistics.mean(s_orders),
+        "SHR_mean": statistics.mean(shrs),
+        "SHR_std": statistics.stdev(shrs) if len(shrs) > 1 else 0.0,
+        "per_sample": results,
+    }
 
 
 def main():
@@ -121,17 +169,55 @@ def main():
         "--oracle", type=str, default=None,
         help="Path to oracle graph JSON (full ImageDataSchema or nodes + edges)",
     )
+    parser.add_argument(
+        "--batch_dir", type=str, default=None,
+        help="Directory for batch eval: expects pred_*.json + oracle_*.json pairs",
+    )
     parser.add_argument("--image", type=str, default=None, help="Source image (unused, for future)")
     parser.add_argument("--alpha", type=float, default=0.5, help="FGW alpha")
     parser.add_argument("--tau_node", type=float, default=0.8)
     parser.add_argument("--tau_edge", type=float, default=0.7)
     parser.add_argument("--tau_order", type=float, default=0.6)
+    parser.add_argument("--narrative", action="store_true", help="Use narrative DGR style")
     parser.add_argument(
         "--demo", action="store_true",
         help="Run built-in demo with the oracle graph from A/SDPO/",
     )
     args = parser.parse_args()
 
+    cfg_kw = dict(alpha=args.alpha, tau_node=args.tau_node,
+                  tau_edge=args.tau_edge, tau_order=args.tau_order)
+
+    # ---- batch mode ----
+    if args.batch_dir:
+        import glob as _glob
+        pred_files = sorted(_glob.glob(os.path.join(args.batch_dir, "pred_*.json")))
+        pairs = []
+        for pf in pred_files:
+            stem = os.path.basename(pf).replace("pred_", "oracle_")
+            of = os.path.join(args.batch_dir, stem)
+            if not os.path.exists(of):
+                continue
+            pred_g = _load_graph_json(pf)
+            oraw = _load_image_data(of)
+            orac_g = oraw.get("oracle_graph", oraw)
+            pairs.append((pred_g, orac_g,
+                          oraw.get("image_id", stem),
+                          oraw.get("adversarial_scenario", "?")))
+        summary = evaluate_batch(pairs, **cfg_kw)
+        print("=" * 70)
+        print(f"  Batch evaluation: {summary['count']} samples")
+        print("=" * 70)
+        if summary["count"]:
+            print(f"  S_node  mean = {summary['S_node_mean']:.4f}")
+            print(f"  S_edge  mean = {summary['S_edge_mean']:.4f}")
+            print(f"  S_order mean = {summary['S_order_mean']:.4f}")
+            print(f"  SHR     mean = {summary['SHR_mean']:.4f}  "
+                  f"std = {summary['SHR_std']:.4f}")
+        print("=" * 70)
+        return
+
+    # ---- single / demo mode ----
     if args.demo:
         oracle_path = os.path.join(
             _PARENT, "A", "SDPO", "global_oracle_graph_demo.json"
@@ -163,8 +249,8 @@ def main():
     report = evaluate(
         predicted_graph, oracle_graph,
         image_id=image_id, scenario=scenario,
-        alpha=args.alpha,
-        tau_node=args.tau_node, tau_edge=args.tau_edge, tau_order=args.tau_order,
+        narrative=args.narrative,
+        **cfg_kw,
     )
 
     print()
