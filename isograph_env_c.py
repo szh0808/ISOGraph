@@ -276,22 +276,215 @@ class IsoGraphEnvironment:
         )
 
     def _default_local_graph(self) -> Dict[str, Any]:
-        """Fallback when no evidence has been accumulated."""
-        nodes = self.oracle_graph.get("nodes", [])[:3]
-        return {
-            "nodes": [
-                {
-                    "node_id": n.get("node_id", ""),
-                    "polygon": n.get("polygon", [0] * 8),
-                    "text": n.get("text", ""),
-                    "type": n.get("type", "UNKNOWN"),
-                }
-                for n in nodes
-            ],
-            "edges": [
-                {"source": nodes[0].get("node_id", ""), "target": nodes[1].get("node_id", ""), "type": "READS_AFTER"}
-            ] if len(nodes) >= 2 else [],
+        """Fallback when no evidence has been accumulated.
+
+        Returns an EMPTY local graph so that FGW verification
+        correctly identifies all oracle nodes as missing (S_node ≈ 0).
+        """
+        return {"nodes": [], "edges": []}
+
+    # ==================================================================
+    # Response text → local graph parser
+    # ==================================================================
+
+    @staticmethod
+    def parse_response_to_local_graph(
+        response_text: str,
+        image_width: int = 1000,
+        image_height: int = 1000,
+    ) -> Dict[str, Any]:
+        """Parse a model's text response into a local graph for FGW.
+
+        Tries three strategies in order:
+          1. If the response contains a JSON object with "nodes"/"edges" keys,
+             parse it directly (structured output from a well-trained model).
+          2. If the response contains inline node mentions like
+             ``MAIN_TEXT: "some text"`` or ``node_id: n_xxx``, build nodes
+             from those mentions.
+          3. Otherwise return an empty graph (= model produced no useful
+             structural prediction → FGW will give low scores → strong DGR).
+
+        Args:
+            response_text: The decoded text from the model's generation.
+            image_width:  Page width for fallback polygon placement.
+            image_height: Page height for fallback polygon placement.
+
+        Returns:
+            Dict with "nodes" and "edges" lists suitable for FGWVerifier.
+        """
+        if not response_text or not response_text.strip():
+            return {"nodes": [], "edges": []}
+
+        # ---- Strategy 1: JSON block ----
+        graph = IsoGraphEnvironment._try_parse_json_graph(response_text)
+        if graph is not None:
+            return graph
+
+        # ---- Strategy 2: Regex extraction ----
+        graph = IsoGraphEnvironment._try_parse_text_mentions(
+            response_text, image_width, image_height
+        )
+        if graph is not None and graph.get("nodes"):
+            return graph
+
+        # ---- Strategy 3: Empty graph ----
+        return {"nodes": [], "edges": []}
+
+    @staticmethod
+    def _try_parse_json_graph(text: str) -> Optional[Dict[str, Any]]:
+        """Try to extract a JSON graph from the response text."""
+        # Look for ```json ... ``` blocks first
+        import re as _re
+        json_block = _re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, _re.DOTALL)
+        candidates = []
+        if json_block:
+            candidates.append(json_block.group(1))
+
+        # Also try to find any top-level JSON object
+        brace_starts = [i for i, c in enumerate(text) if c == '{']
+        for start in brace_starts[:5]:  # limit search
+            depth = 0
+            for end in range(start, min(start + 50000, len(text))):
+                if text[end] == '{':
+                    depth += 1
+                elif text[end] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        candidates.append(text[start:end + 1])
+                        break
+
+        for candidate in candidates:
+            try:
+                data = json.loads(candidate)
+                if isinstance(data, dict):
+                    # Direct graph format
+                    if "nodes" in data and isinstance(data["nodes"], list):
+                        return {
+                            "nodes": data["nodes"],
+                            "edges": data.get("edges", []),
+                        }
+                    # Wrapped in oracle_graph
+                    if "oracle_graph" in data:
+                        og = data["oracle_graph"]
+                        if isinstance(og, dict) and "nodes" in og:
+                            return {
+                                "nodes": og["nodes"],
+                                "edges": og.get("edges", []),
+                            }
+            except (json.JSONDecodeError, TypeError):
+                continue
+        return None
+
+    @staticmethod
+    def _try_parse_text_mentions(
+        text: str,
+        image_width: int,
+        image_height: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Extract node mentions from free-text response."""
+        import re as _re
+
+        # Known node types
+        NODE_TYPES = {
+            "MAIN_TEXT", "ANNOTATION", "SIDE_MARGINALIA", "ADDED_TEXT",
+            "EDIT_MARK", "PUNCTUATION", "IMAGE_REGION", "SEAL",
+            "RED_SEAL_STAMP", "HEADER", "INTERLINEAR",
+            "INTERLINEAR_ANNOTATION", "OUTER_PAGE_FRAME",
+            "COLUMN_SEPARATOR", "CENTER_COLUMN",
         }
+
+        nodes = []
+        edges = []
+        node_ids_seen = set()
+
+        # Pattern: "TYPE: text content" or "TYPE - text content"
+        type_pattern = "|".join(sorted(NODE_TYPES, key=len, reverse=True))
+        matches = _re.finditer(
+            rf"(?:^|\s)({type_pattern})\s*[:：\-]\s*[\"「]?([^\"」\n]{{1,100}})[\"」]?",
+            text, _re.IGNORECASE | _re.MULTILINE,
+        )
+
+        col_x = 100
+        y_cursor = 100
+        for i, m in enumerate(matches):
+            node_type_raw = m.group(1).strip().upper()
+            node_text = m.group(2).strip().rstrip(".,;。，")
+            if not node_text:
+                continue
+
+            node_id = f"resp_n{i}"
+            if node_id in node_ids_seen:
+                continue
+            node_ids_seen.add(node_id)
+
+            # Create a rough polygon (stacked vertically)
+            x0, y0 = col_x, y_cursor
+            x1, y1 = min(col_x + 200, image_width), min(y_cursor + 80, image_height)
+            y_cursor = y1 + 10
+
+            nodes.append({
+                "node_id": node_id,
+                "polygon": [x0, y0, x1, y0, x1, y1, x0, y1],
+                "text": node_text,
+                "type": node_type_raw,
+            })
+
+            # Chain as READS_AFTER
+            if len(nodes) > 1:
+                edges.append({
+                    "source": nodes[-2]["node_id"],
+                    "target": node_id,
+                    "type": "READS_AFTER",
+                })
+
+        if nodes:
+            return {"nodes": nodes, "edges": edges}
+        return None
+
+    def get_dgr_feedback_for_response(
+        self,
+        response_text: str,
+        oracle_graph: Optional[Dict[str, Any]] = None,
+        image_id: Optional[str] = None,
+    ) -> str:
+        """Convenience method: parse response → FGW → DGR in one call.
+
+        This is the primary interface for Member A's training loop.
+
+        Args:
+            response_text: Decoded model output text.
+            oracle_graph: Per-sample oracle graph dict. If None, uses
+                self.oracle_graph (set at init or swapped per-sample).
+            image_id: Optional image identifier for DGR report.
+
+        Returns:
+            DGR feedback string (never None).
+        """
+        # Parse response into local graph
+        local_dict = self.parse_response_to_local_graph(
+            response_text,
+            image_width=self.img_width,
+            image_height=self.img_height,
+        )
+
+        # Use per-sample oracle if provided
+        og = oracle_graph if oracle_graph is not None else self.oracle_graph
+        if not og or not og.get("nodes"):
+            return (
+                "[DGR Diagnostic Report] Oracle graph not available. "
+                "Cannot perform FGW verification."
+            )
+
+        # Run FGW verification
+        result: FGWResult = self.fgw_verifier.verify(local_dict, og)
+
+        # Generate DGR
+        dgr = self.dgr_generator.generate(
+            result,
+            image_id=image_id or self.image_id,
+            scenario=self.scenario,
+        )
+        return dgr
 
     # ==================================================================
     # step() — top-level dispatch (A's ActionInterceptor calls this)
