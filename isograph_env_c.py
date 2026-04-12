@@ -446,6 +446,7 @@ class IsoGraphEnvironment:
         response_text: str,
         oracle_graph: Optional[Dict[str, Any]] = None,
         image_id: Optional[str] = None,
+        scenario: Optional[str] = None,
     ) -> str:
         """Convenience method: parse response → FGW → DGR in one call.
 
@@ -456,6 +457,8 @@ class IsoGraphEnvironment:
             oracle_graph: Per-sample oracle graph dict. If None, uses
                 self.oracle_graph (set at init or swapped per-sample).
             image_id: Optional image identifier for DGR report.
+            scenario: Per-sample adversarial scenario (e.g. NOTE_MISANCHORING).
+                If None, falls back to self.scenario.
 
         Returns:
             DGR feedback string (never None).
@@ -478,11 +481,11 @@ class IsoGraphEnvironment:
         # Run FGW verification
         result: FGWResult = self.fgw_verifier.verify(local_dict, og)
 
-        # Generate DGR
+        # Generate DGR with per-sample scenario
         dgr = self.dgr_generator.generate(
             result,
             image_id=image_id or self.image_id,
-            scenario=self.scenario,
+            scenario=scenario or self.scenario,
         )
         return dgr
 
